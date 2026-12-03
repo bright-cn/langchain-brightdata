@@ -1,14 +1,246 @@
 """Utility for Bright Data API interactions."""
 import json
+import re
 import time
-from typing import Any, Dict, List, Literal, Optional
+import urllib.parse
+import warnings
+from typing import Any, Dict, Optional
+
 import aiohttp
 import requests
+from langchain_core._api import LangChainDeprecationWarning
 from langchain_core.utils import get_from_dict_or_env
 from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
-import urllib.parse
 
 BRIGHTDATA_API_URL = "https://api.brightdata.com"
+
+# Seconds. How long one search may take. Measured 2026-12-01: Google jobs answered in 27 to 60 s
+# and Bing in 47 to 57 s, so a 60 s limit cut off answers that were on their way.
+# 120 s is the limit BrightDataWebFetch has.
+SEARCH_TIMEOUT = 120
+# Measured on 2026-11-25: POST /zone took 32-52 s, and a new zone went on
+# answering "not found" for up to 145 s after that.
+ZONE_CREATE_TIMEOUT = 120
+ZONE_READY_TIMEOUT = 240
+ZONE_READY_POLL = 5
+# A request with no timeout can hang for ever.
+SCRAPER_TIMEOUT = 120
+
+# Only these two return structured results (measured 2026-11-26, 10 runs per engine).
+SEARCH_ENGINES = ("google", "bing")
+# The query parameters below are the ones in Bright Data's SERP API documentation
+# (read 2026-12-01):
+# https://docs.brightdata.com/scraping-automation/serp-api/query-parameters/google
+# https://docs.brightdata.com/scraping-automation/serp-api/query-parameters/bing
+# Engine -> its names for the country and the language.
+_SEARCH_LOCALE = {"google": ("gl", "hl"), "bing": ("cc", "setLang")}
+# Google only: Bing has no parameter for a search type. "tbm=isch" was retired in March
+# 2026 in favour of "udm=2". A value not listed here is refused: sent as it is, a guess
+# such as "news" cost two paid calls and 144 seconds before it failed.
+_GOOGLE_SEARCH_TYPES = {
+    "isch": "udm=2",
+    "shop": "udm=28",
+    "nws": "tbm=nws",
+    "jobs": "ibp=htl;jobs",
+}
+# Bright Data blocks a query for 15 seconds after it fails, so an instant retry cannot work:
+# https://docs.brightdata.com/scraping-automation/serp-api/debugging
+SEARCH_RETRY_WAIT = 15
+# Failures that the same request will hit again: the caller has to change something first.
+_RATE_LIMIT_CODES = ("sr_rate_limit", "bucket_rate_limit", "client_10110")
+# The 15-second block on one query. Sent as HTTP 429, but waiting does fix it.
+_QUERY_BLOCKED_CODES = ("failed_query_rejected", "repeat_query_rejected")
+# Bright Data says how long the block lasts: "after a minimum of 60 seconds".
+_BLOCKED_FOR = re.compile(r"minimum of (\d+) seconds")
+# What a country and a language code look like: "us", "de"; "en", "pt-BR", "zh-CN".
+_COUNTRY = re.compile(r"[A-Za-z]{2}")
+_LANGUAGE = re.compile(r"[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,4})?")
+# Device -> brd_mobile value. None and "desktop" send nothing.
+_DEVICES = {"mobile": "1", "ios": "ios", "android": "android"}
+
+# The Fetch API: one page per call, no zone. Tool format -> field in the reply.
+FETCH_DATASET_ID = "gd_m6gjtfmeh43we6cqc"
+FETCH_FIELDS = {"markdown": "markdown", "text": "html2text", "html": "page_html"}
+# Seconds. The Fetch API holds a request for about one minute. Then it answers 202 with a
+# snapshot id and goes on reading the page:
+# https://docs.brightdata.com/api-reference/scrapers/synchronous-requests
+# So the first request waits longer than that minute, and a 202 is followed until the page
+# is ready or FETCH_TIMEOUT seconds have passed since the call started.
+FETCH_FIRST_REPLY = 70
+FETCH_TIMEOUT = 120
+# One follow-up request. It never gets more than the time that is left.
+FETCH_POLL_REPLY = 30
+# Between follow-up requests the reply's own Retry-After is used (seen live on 2026-11-30:
+# 10 from the 202 of /scrape, 1 or 5 from /progress, 30 from /snapshot). FETCH_POLL when it names none, FETCH_POLL_MAX at most.
+FETCH_POLL = 2
+FETCH_POLL_MAX = 10
+# A 502 from the first request is a server error at Bright Data's end. The request is
+# sent once more, as Bright Data's own MCP server does, when the limit leaves time for it.
+FETCH_RETRY_STATUS = 502
+# Bright Data's docs spell it "canceled"; its JS SDK checks "cancelled".
+_FETCH_ENDED = ("failed", "canceled", "cancelled")
+# A snapshot id goes into the address of the follow-up requests, so only plain ids are used.
+_SNAPSHOT_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+_ZONE_NOT_FOUND = re.compile(r'zone ".*" not found')
+# How much of Bright Data's own text an error message carries. The longest reply seen
+# (a request validation error) is about 250 characters.
+_SAID_LIMIT = 600
+
+
+def warn_results_count(stacklevel: int = 2) -> None:
+    """Tell the developer that results_count no longer does anything."""
+    warnings.warn(
+        "results_count no longer does anything and will be removed in "
+        "langchain-brightdata 0.4.0. Google and Bing stopped letting a request choose "
+        "the number of results; each search returns about 10. Remove the setting.",
+        LangChainDeprecationWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _error_code(response: requests.Response) -> str:
+    """Bright Data's short error code. Both header spellings are in use."""
+    headers = response.headers
+    return headers.get("x-brd-error-code") or headers.get("x-brd-err-code") or ""
+
+
+def _real_status(response: requests.Response) -> int:
+    """The status of the search itself.
+
+    Once a request passes the key and request checks, Bright Data answers HTTP 200 and
+    puts the real status in the x-brd-status-code header (seen live on 2026-11-29 for 400,
+    403 and 502). An outer status that is itself an error always stands.
+    """
+    inner = response.headers.get("x-brd-status-code", "").strip()
+    if response.status_code < 400 and re.fullmatch(r"[1-5][0-9]{2}", inner):
+        return int(inner)
+    return response.status_code
+
+
+def _error_reason(response: requests.Response) -> str:
+    """The text Bright Data sent about a failed request, unchanged, or "" when it sent none.
+
+    x-brd-error is the short sentence and x-brd-err-msg the long one, which usually repeats
+    the short one and adds the fix. A bad key or a bad request has neither header: the
+    reason is the body.
+    """
+    headers = response.headers
+    short = (headers.get("x-brd-error") or "").strip()
+    long = (headers.get("x-brd-err-msg") or "").strip()
+    if short and long and short not in long and long not in short:
+        said = f"{short} | {long}"
+    else:
+        said = max(short, long, key=len)
+    if not said and (_real_status(response) >= 400 or _error_code(response)):
+        said = response.text.strip()
+    if len(said) > _SAID_LIMIT:
+        said = said[:_SAID_LIMIT] + "..."
+    return said
+
+
+def _zone_missing(response: requests.Response) -> bool:
+    """Bright Data reports a missing zone as HTTP 400 text or as a header on an empty 200."""
+    if _error_code(response) == "client_10002":
+        return True
+    return response.status_code >= 400 and bool(_ZONE_NOT_FOUND.search(response.text))
+
+
+def _reply(response: requests.Response) -> str:
+    """A failed reply as an error message shows it: real status, Bright Data's text, code."""
+    reason = _error_reason(response)
+    code = _error_code(response)
+    said = f"HTTP {_real_status(response)}"
+    if reason:
+        said += f": {reason}"
+    elif not code:
+        said += " with an empty reply"
+    if code:
+        said += f" [{code}]"
+    return said
+
+
+def _search_failed(response: requests.Response) -> bool:
+    """A failed search is often HTTP 200 with an empty body and the reason in a header."""
+    if _real_status(response) >= 400 or not response.text.strip():
+        return True
+    return bool(_error_code(response) or _error_reason(response))
+
+
+def _is_rate_limit(response: requests.Response) -> bool:
+    code = _error_code(response)
+    if code in _QUERY_BLOCKED_CODES:
+        return False
+    return _real_status(response) == 429 or code in _RATE_LIMIT_CODES
+
+
+def _blocked_for(response: requests.Response) -> int:
+    """Seconds Bright Data says to wait before this query is tried again, 0 when it
+    names none."""
+    found = _BLOCKED_FOR.search(response.text or "")
+    return int(found.group(1)) if found else 0
+
+
+def _search_can_retry(response: requests.Response) -> bool:
+    """False when the same request would get the same answer: a 4xx status or a rate limit.
+
+    The one exception is the 15-second block on a query that just failed: it is sent
+    with status 429, and waiting does fix it.
+    """
+    code = _error_code(response)
+    if code in _QUERY_BLOCKED_CODES:
+        return True
+    if _is_rate_limit(response):
+        return False
+    return not (400 <= _real_status(response) < 500 or code.startswith("client_"))
+
+
+def _final_for_a_new_zone(response: requests.Response) -> bool:
+    """True when a reply from a zone that was just created is an answer, not start-up noise.
+
+    A zone that is starting up answers with odd replies for a couple of minutes, so the
+    wait only ends early on an outer error status or on a reply that carries an error code.
+    """
+    if _search_can_retry(response):
+        return False
+    return response.status_code >= 400 or bool(_error_code(response))
+
+
+def _search_error(
+    response: requests.Response,
+    engine: str,
+    query: str,
+    tries: int,
+    first: Optional[requests.Response] = None,
+) -> str:
+    """What failed, the reply Bright Data sent, and a next step.
+
+    The reason is always the text of the reply, unchanged. This function never names a
+    cause itself, so it cannot contradict the API.
+    """
+    if len(query) > 100:
+        query = query[:100] + "..."
+    if _is_rate_limit(response):
+        next_step = "Send fewer searches per minute, then try again."
+    elif not _search_can_retry(response):
+        next_step = (
+            "A retry would send the same request. Check the API key, the zone and the "
+            "search settings against Bright Data's reply."
+        )
+    else:
+        wait = max(_blocked_for(response), SEARCH_RETRY_WAIT)
+        next_step = f"You can search again after {wait} seconds, or reword the query."
+    attempts = f"after {tries} tries" if tries > 1 else "and was not retried"
+    said = _reply(response)
+    if first is not None and _error_code(response) in _QUERY_BLOCKED_CODES:
+        # The second try met the block that the first failure set. The first reply is
+        # the reason the search failed, so it is shown too.
+        said = f"{_reply(first)}; and to the second try: {said}"
+    return (
+        f'{engine.capitalize()} search for "{query}" failed {attempts} '
+        f"(Bright Data replied: {said}). {next_step}"
+    )
+
 
 class BrightDataAPIWrapper(BaseModel):
     """Base wrapper for Bright Data API."""
@@ -35,59 +267,211 @@ class BrightDataAPIWrapper(BaseModel):
             "Content-Type": "application/json"
         }
 
-class BrightDataUnlockerAPIWrapper(BrightDataAPIWrapper):
-    """Wrapper for Bright Data Web Unlocker API.
-    
-    This wrapper can be used with various Bright Data zones, including "Unlocker",
-    "scraper", and other API-accessible services.
-    """
+class BrightDataWebFetchAPIWrapper(BrightDataAPIWrapper):
+    """Wrapper for the Bright Data Fetch API. Reads one page; needs no zone."""
 
-    def get_page_content(
-        self,
-        url: str,
-        zone: str = "unlocker",
-        format: Optional[Literal["raw"]] = "raw",
-        country: Optional[str] = None,
-        data_format: Optional[Literal["html", "markdown", "screenshot"]] = None,
-    ) -> Dict:
-        """Get content from a web page using Bright Data Web Unlocker.
-        
-        Args:
-            url: URL to access
-            zone: Bright Data zone (default "unlocker")
-            format: Response format ("raw" is standard)
-            country: Two-letter country code for geo-targeting (e.g., "us", "gb")
-            data_format: Content format type (html, markdown, screenshot)
-            disable_captcha: Whether to disable automatic CAPTCHA solving
-            custom_headers: Custom HTTP headers to send with the request
-            custom_cookies: Custom cookies to send with the request
-            expect_elements: Elements to wait for before returning the page
-            user_agent_type: Type of user agent to use (desktop or mobile)
-            
-        Returns:
-            Dictionary containing the response data
+    def fetch_page(
+        self, url: str, format: str = "markdown", timeout: float = FETCH_TIMEOUT
+    ) -> str:
+        """Return the page at `url` as markdown, plain text or HTML.
+
+        Waits up to `timeout` seconds in all. Raises ValueError with what went wrong
+        when the page cannot be read.
         """
-        params = {
-            "zone": zone,
-            "url": url,
-            "format": format
-        }
-        
-        if country:
-            params["country"] = country
-        if data_format:
-            params["data_format"] = data_format
-        
-        params = {k: v for k, v in params.items() if v is not None}
+        if format not in FETCH_FIELDS:
+            raise ValueError(f'format must be one of {", ".join(FETCH_FIELDS)}, not "{format}"')
+        if not 0 < timeout < float("inf"):
+            raise ValueError(f"timeout must be a number of seconds above 0, not {timeout}")
+        deadline = time.monotonic() + timeout
+        first_reply = min(FETCH_FIRST_REPLY, timeout)
+        try:
+            response = self._scrape(url, first_reply)
+        except requests.exceptions.Timeout:
+            raise ValueError(
+                f"Could not read {url}: Bright Data sent no reply in "
+                f"{_seconds(first_reply)} seconds."
+            ) from None
+        if response.status_code == FETCH_RETRY_STATUS:
+            response = self._scrape_again(url, response, deadline)
+        if response.status_code == 202:
+            response = self._follow_snapshot(url, response, deadline, timeout)
+        # Every failure below carries what Bright Data replied, as sent. Nothing is added
+        # about the cause: the reply is the only thing known about it.
+        if response.status_code >= 400:
+            raise ValueError(f"Could not read {url} (Bright Data replied: {_fetch_said(response)}).")
 
-        response = requests.post(
-            f"{BRIGHTDATA_API_URL}/request",
-            json=params,
-            headers=self._get_headers(),
+        try:
+            records = response.json()
+        except ValueError:
+            records = None
+        record = records[0] if isinstance(records, list) and records else None
+        if not isinstance(record, dict):
+            raise ValueError(
+                f"Could not read {url}: the reply holds no page "
+                f"(Bright Data replied: {_fetch_said(response)})."
+            )
+        # A page error is shown whole: Bright Data's reason often ends after the URL.
+        error, code = record.get("error"), record.get("error_code")
+        if error or code:
+            said = " ".join([_as_sent(error)] * bool(error) + [f"({_as_sent(code)})"] * bool(code))
+            raise ValueError(f"Could not read {url}: {said}")
+
+        # A page can lack one format (for example markdown); fall back to the readable ones.
+        tried = [format] + [other for other in ("markdown", "text") if other != format]
+        for name in tried:
+            content = record.get(FETCH_FIELDS[name])
+            if isinstance(content, str) and content.strip():
+                return content
+        raise ValueError(
+            f"Could not read {url}: the reply holds no {', '.join(tried[:-1])} or {tried[-1]} "
+            f"(Bright Data replied: {_fetch_said(response)})."
         )
-        
-        return response.text
-    
+
+
+    def _scrape(self, url: str, timeout: float) -> requests.Response:
+        return requests.post(
+            f"{BRIGHTDATA_API_URL}/datasets/v3/scrape",
+            params={"dataset_id": FETCH_DATASET_ID, "format": "json", "include_errors": "true"},
+            json=[{"url": url}],
+            headers=self._get_headers(),
+            timeout=timeout,
+        )
+
+    def _scrape_again(
+        self, url: str, failed: requests.Response, deadline: float
+    ) -> requests.Response:
+        """Send the request once more after a 502, and return the reply to report.
+
+        That is the second reply. When the limit leaves no time for a second request, or
+        it gets no reply, it is the first one: the last thing Bright Data said.
+        """
+        wait = _fetch_wait(failed)
+        reply_in = min(FETCH_FIRST_REPLY, deadline - time.monotonic() - wait)
+        if reply_in <= 0:
+            return failed
+        time.sleep(wait)
+        try:
+            return self._scrape(url, reply_in)
+        except requests.exceptions.RequestException:
+            return failed
+
+    def _follow_snapshot(
+        self, url: str, still_running: requests.Response, deadline: float, timeout: float
+    ) -> requests.Response:
+        """Follow a 202 from the Fetch API and return the reply that ends the wait.
+
+        That is the ready snapshot, or an error reply; fetch_page reads both the same way
+        as a first reply. Raises ValueError when Bright Data ends the request, or when
+        `deadline` passes: the message then carries the last reply Bright Data sent.
+
+        No request is sent, and no wait is started, once `deadline` has passed. A request
+        that is already on its way gets the time that is left; `requests` applies that to
+        each read, so such a request can end a moment after the deadline.
+        """
+        try:
+            snapshot = still_running.json().get("snapshot_id")
+        except (ValueError, AttributeError):
+            snapshot = None
+        if not isinstance(snapshot, str) or not _SNAPSHOT_ID.fullmatch(snapshot):
+            raise ValueError(
+                f"Could not read {url}: the reply holds no snapshot id to ask again with "
+                f"(Bright Data replied: {_fetch_said(still_running)})."
+            )
+        last = still_running
+
+        def left() -> float:
+            """Seconds for the next request. Raises when the limit has passed."""
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise ValueError(
+                    f"Could not read {url} within {_seconds(timeout)} seconds "
+                    f"(Bright Data replied: {_fetch_said(last)})."
+                )
+            return min(FETCH_POLL_REPLY, seconds)
+
+        while True:
+            wait = _fetch_wait(last)
+            if deadline - time.monotonic() <= wait:
+                # Raises: there is no time for the wait and a request after it.
+                deadline = time.monotonic()
+                left()
+            time.sleep(wait)
+            try:
+                reply_in = left()
+                progress = requests.get(
+                    f"{BRIGHTDATA_API_URL}/datasets/v3/progress/{snapshot}",
+                    headers=self._get_headers(),
+                    timeout=reply_in,
+                )
+                if progress.status_code >= 400:
+                    return progress
+                last = progress
+                status = _fetch_status(progress)
+                if status in _FETCH_ENDED:
+                    raise ValueError(
+                        f"Could not read {url}: Bright Data ended the request "
+                        f"(Bright Data replied: {_fetch_said(progress)})."
+                    )
+                if status != "ready":
+                    continue
+                reply_in = left()
+                page = requests.get(
+                    f"{BRIGHTDATA_API_URL}/datasets/v3/snapshot/{snapshot}",
+                    params={"format": "json"},
+                    headers=self._get_headers(),
+                    timeout=reply_in,
+                )
+                if page.status_code != 202:
+                    return page
+                last = page
+            except requests.exceptions.RequestException:
+                # This one request got no reply, or the connection broke. The page may
+                # still arrive, so the wait goes on until the limit.
+                continue
+
+
+def _as_sent(value: Any) -> str:
+    """A value from a JSON reply, written as JSON when it is not text."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _cut(said: str) -> str:
+    return said[:_SAID_LIMIT] + "..." if len(said) > _SAID_LIMIT else said
+
+
+def _fetch_said(response: requests.Response) -> str:
+    """What Bright Data replied, as it was sent: the status and the body."""
+    said = _cut((response.text or "").strip())
+    if not said:
+        return f"HTTP {response.status_code} with an empty reply"
+    return f"HTTP {response.status_code}: {said}"
+
+
+def _seconds(seconds: float) -> str:
+    """120.0 -> "120", 2.5 -> "2.5", and never 1.2e+06."""
+    return f"{seconds:.10g}"
+
+
+def _fetch_status(response: requests.Response) -> str:
+    try:
+        status = response.json().get("status")
+    except (ValueError, AttributeError):
+        return ""
+    return status.strip().lower() if isinstance(status, str) else ""
+
+
+def _fetch_wait(response: requests.Response) -> float:
+    """Seconds to wait before asking again: the reply's Retry-After, within our limits."""
+    try:
+        wait = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        return FETCH_POLL
+    if not 0 < wait < float("inf"):
+        return FETCH_POLL
+    return min(wait, FETCH_POLL_MAX)
+
 
 class BrightDataSERPAPIWrapper(BrightDataAPIWrapper):
     """Wrapper for Bright Data SERP API."""
@@ -99,7 +483,7 @@ class BrightDataSERPAPIWrapper(BrightDataAPIWrapper):
         search_engine: Optional[str] = "google",
         country: Optional[str] = "us",
         language: Optional[str] = "en",
-        results_count: Optional[int] = 10,
+        results_count: Optional[int] = None,
         search_type: Optional[str] = None,
         device_type: Optional[str] = None,
         parse_results: Optional[bool] = False,
@@ -111,43 +495,72 @@ class BrightDataSERPAPIWrapper(BrightDataAPIWrapper):
             search_engine: Search engine to use (default "google")
             country: Two-letter country code for geo-targeting (e.g., "us", "gb")
             language: Two-letter language code (e.g., "en", "es")
-            results_count: Number of results to return
-            search_type: Type of search (e.g., "shop", "news", "images")
+            results_count: Does nothing and will be removed in 0.4.0. Google and Bing
+                no longer let a request choose the number of results.
+            search_type: Google only. "isch" (images), "shop", "nws" (news) or "jobs"
             device_type: Device type to simulate ("desktop" (Deafult) or "mobile")
             parse_results: Whether to return parsed JSON results
             
         Returns:
             Dictionary containing the search results
         """
+        engine = search_engine.strip().lower() if isinstance(search_engine, str) else ""
+        if engine not in SEARCH_ENGINES:
+            raise ValueError(
+                f'search_engine must be "google" or "bing". Got "{search_engine}".'
+            )
+        search_engine = engine
+        asked = query
         query = urllib.parse.quote(query)
         url = f"https://www.{search_engine}.com/search?q={query}"
         
         params = []
         
+        # Each engine has its own names for these two. Bright Data removes a name the
+        # engine does not know, and the search then runs from a country of its choosing.
+        country_name, language_name = _SEARCH_LOCALE[engine]
         if country:
-            params.append(f"gl={country}")
-        
+            if not _COUNTRY.fullmatch(str(country)):
+                raise ValueError(
+                    'country must be a two-letter country code such as "us" or "de". '
+                    f'Got "{country}".'
+                )
+            params.append(f"{country_name}={country}")
+
         if language:
-            params.append(f"hl={language}")
-        
-        if results_count:
-            params.append(f"num={results_count}")
+            if not _LANGUAGE.fullmatch(str(language)):
+                raise ValueError(
+                    'language must be a language code such as "en", "de" or "pt-BR". '
+                    f'Got "{language}".'
+                )
+            params.append(f"{language_name}={language}")
+
+        if results_count is not None:
+            warn_results_count(stacklevel=3)
         
         if parse_results:
-            params.append(f"brd_json=1")
+            params.append("brd_json=1")
 
         if search_type:
-            if search_type == "jobs":
-                params.append("ibp=htl;jobs")
-            else:
-                params.append(f"tbm={search_type}")
-        if device_type:
-            if device_type == "mobile":
-                params.append("brd_mobile=1")
-            elif device_type == "ios":
-                params.append("brd_mobile=ios")
-            elif device_type == "android":
-                params.append("brd_mobile=android")
+            if engine != "google":
+                raise ValueError(
+                    f'search_type "{search_type}" works only with Google: Bing has no '
+                    "setting for images, shopping, news or jobs. Leave search_type "
+                    'empty, or set search_engine to "google".'
+                )
+            if search_type not in _GOOGLE_SEARCH_TYPES:
+                raise ValueError(
+                    'search_type must be "isch" (images), "shop" (shopping), "nws" (news) '
+                    f'or "jobs", or empty for a web search. Got "{search_type}".'
+                )
+            params.append(_GOOGLE_SEARCH_TYPES[search_type])
+        if device_type and device_type != "desktop":
+            if device_type not in _DEVICES:
+                raise ValueError(
+                    'device_type must be "mobile", "ios" or "android", or empty for a '
+                    f'desktop. Got "{device_type}".'
+                )
+            params.append(f"brd_mobile={_DEVICES[device_type]}")
         
         if params:
             url += "&" + "&".join(params)
@@ -157,16 +570,112 @@ class BrightDataSERPAPIWrapper(BrightDataAPIWrapper):
             "url": url,
             "format": "raw",
         }
-        
+        # Bing takes the country from where the request comes from, more than from "cc".
+        # Measured 2026-12-01: with "cc" alone 2 of 20 searches came from the asked
+        # country, with the API's own "country" field 24 of 30. Google follows "gl".
+        if engine == "bing" and country:
+            request_params["country"] = country
+
         request_params = {k: v for k, v in request_params.items() if v is not None}
 
-        response = requests.post(
-            f"{BRIGHTDATA_API_URL}/request",
-            json=request_params,
-            headers=self._get_headers(),
-        )
+        response = self._send_search(request_params)
+        if _zone_missing(response):
+            # A new account has no SERP API zone. Create it, then search until it answers:
+            # a zone made through the API can report "not found" for a couple of minutes.
+            self._create_serp_zone(zone)
+            deadline = time.monotonic() + ZONE_READY_TIMEOUT
+            # The loop always ends: it stops at the first real reply, at a failure that
+            # waiting cannot fix (bad key, rate limit), or at the deadline.
+            sent = 1
+            while True:
+                response = self._send_search(request_params)
+                sent += 1
+                missing = _zone_missing(response)
+                # A zone that is still warming up can also answer 200 with an empty body,
+                # or with the 15-second block on the query that just failed.
+                if not missing and not _search_failed(response):
+                    return response.text
+                if not missing and _final_for_a_new_zone(response):
+                    raise ValueError(_search_error(response, search_engine, asked, sent))
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        f'The search zone "{zone}" did not return results within '
+                        f"{ZONE_READY_TIMEOUT} seconds of the request to create it "
+                        f"(Bright Data replied: {_reply(response)}). "
+                        "Try the search again in a minute."
+                    )
+                time.sleep(ZONE_READY_POLL)
+
+        tries = 1
+        # A block longer than the wait would only reject the second try as well.
+        if (
+            _search_failed(response)
+            and _search_can_retry(response)
+            and _blocked_for(response) <= SEARCH_RETRY_WAIT
+        ):
+            time.sleep(SEARCH_RETRY_WAIT)
+            tries = 2
+            first = response
+            try:
+                response = self._send_search(request_params)
+            except ValueError:
+                # The second try got no reply at all: report the reason from the first.
+                pass
+            if _search_failed(response):
+                raise ValueError(_search_error(response, search_engine, asked, tries, first))
+        if _search_failed(response):
+            raise ValueError(_search_error(response, search_engine, asked, tries))
 
         return response.text
+
+    def _send_search(self, request_params: Dict[str, Any]) -> requests.Response:
+        try:
+            return requests.post(
+                f"{BRIGHTDATA_API_URL}/request",
+                json=request_params,
+                headers=self._get_headers(),
+                timeout=SEARCH_TIMEOUT,
+            )
+        except requests.exceptions.Timeout:
+            raise ValueError(
+                f"The search got no reply from Bright Data in {SEARCH_TIMEOUT} seconds. "
+                "Try the search again."
+            ) from None
+        except requests.exceptions.ConnectionError as error:
+            raise ValueError(
+                f"Could not reach Bright Data ({type(error).__name__}). "
+                "Check the network connection, then try the search again."
+            ) from None
+
+    def _create_serp_zone(self, zone: Optional[str]) -> None:
+        """Create a SERP API zone in the account. The caller waits until it answers."""
+        try:
+            response = requests.post(
+                f"{BRIGHTDATA_API_URL}/zone",
+                json={
+                    "zone": {"name": zone, "type": "unblocker"},
+                    "plan": {"type": "unblocker", "serp": True},
+                },
+                headers=self._get_headers(),
+                timeout=ZONE_CREATE_TIMEOUT,
+            )
+        except requests.exceptions.Timeout:
+            # Bright Data goes on creating the zone after the client gives up.
+            return
+        if response.status_code not in (200, 201):
+            reply = response.text.strip()
+            if len(reply) > _SAID_LIMIT:
+                reply = reply[:_SAID_LIMIT] + "..."
+            said = f"HTTP {response.status_code}" + (
+                f": {reply}" if reply else " with an empty reply"
+            )
+            raise ValueError(
+                f'Bright Data did not find the search zone "{zone}", and creating it failed '
+                f"(Bright Data replied: {said}). Check the zone at "
+                f'https://brightdata.com/cp/zones: if it is missing, create a SERP API zone '
+                f'named "{zone}" there. Creating zones through the API is limited to keys '
+                "with the Admin or Ops role."
+            )
 
 
 class BrightDataWebScraperAPIWrapper(BrightDataAPIWrapper):
@@ -215,6 +724,7 @@ class BrightDataWebScraperAPIWrapper(BrightDataAPIWrapper):
             params={"dataset_id": dataset_id, "include_errors": "true"},
             json=[request_data],
             headers=self._get_headers(),
+            timeout=SCRAPER_TIMEOUT,
         )
 
         if response.status_code == 200:
@@ -234,6 +744,7 @@ class BrightDataWebScraperAPIWrapper(BrightDataAPIWrapper):
                     f"{BRIGHTDATA_API_URL}/datasets/v3/snapshot/{snapshot_id}",
                     params={"format": "json"},
                     headers=self._get_headers(),
+                    timeout=SCRAPER_TIMEOUT,
                 )
 
                 if snapshot_response.status_code == 200:
@@ -290,6 +801,7 @@ class BrightDataWebScraperAPIWrapper(BrightDataAPIWrapper):
                 f"{BRIGHTDATA_API_URL}/datasets/v3/trigger",
                 params={"dataset_id": dataset_id, "include_errors": "true"},
                 json=[request_data],
-                headers=self._get_headers()
+                headers=self._get_headers(),
+                timeout=aiohttp.ClientTimeout(total=SCRAPER_TIMEOUT),
             ) as response:
                 return response
